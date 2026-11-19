@@ -317,7 +317,7 @@ button.day:active u{transform:scale(.86)}
       <textarea id="f-note" maxlength="500" rows="3" placeholder="Optional, z. B. Plan, Gründe, Tipps"></textarea>
     </div>
     <div>
-      <div class="fl" id="a-label">Eis kann fallen ab</div>
+      <div class="fl" id="a-label">Eis-Chance alle</div>
       <div class="stepper" role="group" aria-labelledby="a-label">
         <button id="a-minus" type="button" aria-label="Einen Tag weniger">−</button>
         <output id="a-out"></output>
@@ -469,12 +469,13 @@ function rollover(S,today){
   return {changed:changed,events:events};
 }
 
-/* One drop attempt for a completed day (today or, edited later, a past day). */
+/* One drop attempt for a completed day (today or, edited later, a past day).
+   A habit with after=3 gets a chance on streak day 3, 6, 9, … */
 function rollFor(S,h,day,rnd){
   if(S.freezes>=MAX)return null;
   const s=streakEnding(h,day);
   if(MILESTONES.indexOf(s)>=0){S.freezes++;return {k:'milestone',h:h.name,n:s};}
-  if(h.chance>0&&s>=h.after){
+  if(h.chance>0&&s>0&&s%h.after===0){
     if(rnd()*100<h.chance){S.freezes++;return {k:'earn',h:h.name,n:s};}
   }
   return null;
@@ -827,7 +828,7 @@ function renderList(){
     if(done)doneN++;
     const s=currentStreak(h,curDay);
     const cls=s===0?'zero':(done?'':'pending');
-    const rule=h.chance>0?'Eis ab Tag '+h.after+' · '+h.chance+' %':'Kein Eis';
+    const rule=h.chance>0?(h.after===1?'Eis jeden Tag':'Eis alle '+h.after+' Tage')+' · '+h.chance+' %':'Kein Eis';
     return '<li class="habit" data-id="'+esc(h.id)+'">'+
       '<button class="check" type="button" data-act="toggle" aria-pressed="'+done+'" aria-label="'+esc(h.name)+' heute erledigt">'+CHECK+'</button>'+
       '<div class="hbody">'+
@@ -889,10 +890,11 @@ let closeTimer=null;
 function ruleText(a,c){
   if(c<=0)return 'Dieses Habit lässt kein Eis fallen.';
   if(a<=1)return 'Bei jedem erledigten Tag fällt mit '+c+' % Wahrscheinlichkeit ein Eis.';
-  return 'Ab dem '+a+'. Tag in Folge fällt bei jedem erledigten Tag mit '+c+' % Wahrscheinlichkeit ein Eis.';
+  const ex=[a,2*a,3*a].join(', ');
+  return 'Jeden '+a+'. Tag in Folge (Tag '+ex+' …) fällt mit '+c+' % Wahrscheinlichkeit ein Eis.';
 }
 function syncSheet(){
-  $('#a-out').textContent=sheet.after===1?'Tag 1':'Tag '+sheet.after;
+  $('#a-out').textContent=sheet.after===1?'jeden Tag':sheet.after+' Tage';
   $('#c-out').textContent=sheet.chance+' %';
   $('#rule-text').textContent=ruleText(sheet.after,sheet.chance);
   $('#a-minus').disabled=sheet.after<=1;

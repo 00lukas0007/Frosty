@@ -284,6 +284,7 @@ button.day:active u{transform:scale(.86)}
     <p class="vnote">Springt automatisch ein, wenn du einen Tag verpasst. Gilt für alle Habits.</p>
   </section>
 
+  <p class="sample" id="browser-note" hidden>Das ist die Safari-Version von Frosty, nicht die App auf deinem Home-Bildschirm. Sie hat einen eigenen Speicher. Verbinde hier denselben Token (Einstellungen), damit deine Häkchen überall ankommen.</p>
   <p class="sample" id="sample" hidden>Beispiele zum Ausprobieren. Sie verschwinden, sobald du dein erstes eigenes Habit anlegst.</p>
 
   <section aria-labelledby="hlabel">
@@ -508,6 +509,11 @@ function sampleState(){
     {id:'s3',name:'Gitarre üben',after:2,chance:15,created:addDays(t,-12),checked:y,rollDate:'',done:[addDays(t,-5),addDays(t,-6)],frozen:[]}
   ]};
 }
+function cleanEdits(e){
+  const out={};
+  if(e&&typeof e==='object')Object.keys(e).filter(k=>/^\d{4}-\d\d-\d\d$/.test(k)&&Number(e[k])>0).sort().slice(-90).forEach(k=>{out[k]=Number(e[k]);});
+  return out;
+}
 function normalize(s){
   s.v=1;
   s.freezes=Math.max(0,Math.min(MAX,Number(s.freezes)||0));
@@ -516,6 +522,7 @@ function normalize(s){
   s.editPast=!!s.editPast;
   s.updatedAt=Number(s.updatedAt)||0;
   s.log=Array.isArray(s.log)?s.log:[];
+  s.deleted=(s.deleted&&typeof s.deleted==='object')?s.deleted:{};
   s.habits=(Array.isArray(s.habits)?s.habits:[]).map(h=>({
     id:String(h.id||uid()),
     name:String(h.name||'Habit').slice(0,40),
@@ -526,7 +533,8 @@ function normalize(s){
     checked:h.checked||addDays(h.created||curDay,-1),
     rolled:(Array.isArray(h.rolled)?h.rolled.slice():(h.rollDate?[h.rollDate]:[])).sort().slice(-60),
     done:Array.isArray(h.done)?h.done.slice():[],
-    frozen:Array.isArray(h.frozen)?h.frozen.slice():[]
+    frozen:Array.isArray(h.frozen)?h.frozen.slice():[],
+    edits:cleanEdits(h.edits)
   }));
   const ids=s.habits.map(h=>h.id),seen=new Set();
   s.prio=(Array.isArray(s.prio)?s.prio:[]).filter(id=>{if(ids.indexOf(id)<0||seen.has(id))return false;seen.add(id);return true;});
@@ -540,13 +548,59 @@ function loadLocal(){
 S=loadLocal()||normalize(sampleState());
 DAYSTART=S.dayStart;curDay=todayKey();
 
+/*MERGE-START*/
+/* Combines two copies of the data (this device and GitHub) without losing ticks.
+   Settings, ice count and log come from the copy changed last by the user.
+   Each day uses the copy that changed that day last; days nobody edited
+   explicitly count as done if either copy has them done. */
+function canon(s){
+  return JSON.stringify({f:s.freezes,ds:s.dayStart,ep:!!s.editPast,p:s.prio,del:Object.keys(s.deleted||{}).sort(),
+    h:s.habits.map(h=>[h.id,h.name,h.after,h.chance,h.note||'',h.created,h.checked,h.done.slice().sort(),h.frozen.slice().sort(),(h.rolled||[]).slice().sort(),
+      Object.keys(h.edits||{}).sort().map(k=>k+'@'+h.edits[k])])});
+}
+function mergeStates(L,R){
+  const P=(L.updatedAt||0)>=(R.updatedAt||0)?L:R, O=P===L?R:L;
+  const out=JSON.parse(JSON.stringify(P));
+  const del=Object.assign({},O.deleted||{},P.deleted||{});
+  out.deleted=del;
+  const oById={};O.habits.forEach(h=>{oById[h.id]=h;});
+  const pIds=new Set(P.habits.map(h=>h.id));
+  out.habits=out.habits.filter(h=>!del[h.id]);
+  O.habits.forEach(h=>{if(!pIds.has(h.id)&&!del[h.id])out.habits.push(JSON.parse(JSON.stringify(h)));});
+  out.habits.forEach(h=>{
+    const o=oById[h.id];if(!o)return;
+    const pe=h.edits||{},oe=o.edits||{},pd=new Set(h.done),od=new Set(o.done);
+    const all=new Set(h.done.concat(o.done,Object.keys(pe),Object.keys(oe)));
+    const done=[];
+    all.forEach(d=>{
+      const pt=pe[d]||0,ot=oe[d]||0;
+      const isDone=(pt||ot)?(pt>=ot?pd.has(d):od.has(d)):(pd.has(d)||od.has(d));
+      if(isDone)done.push(d);
+    });
+    const edits={};
+    Object.keys(pe).concat(Object.keys(oe)).forEach(d=>{edits[d]=Math.max(pe[d]||0,oe[d]||0);});
+    h.edits=cleanEdits(edits);
+    h.done=done.sort();
+    const D=new Set(h.done);
+    h.frozen=h.frozen.filter(d=>{if(D.has(d)){out.freezes=Math.min(MAX,out.freezes+1);return false;}return true;});
+    h.rolled=Array.from(new Set((h.rolled||[]).concat(o.rolled||[]))).sort().slice(-60);
+    if(o.created<h.created)h.created=o.created;
+  });
+  const ids=out.habits.map(h=>h.id);
+  out.prio=(out.prio||[]).filter(id=>ids.indexOf(id)>=0);
+  ids.forEach(id=>{if(out.prio.indexOf(id)<0)out.prio.push(id);});
+  out.updatedAt=Math.max(L.updatedAt||0,R.updatedAt||0);
+  return out;
+}
+/*MERGE-END*/
+
 /* ---------- saving + GitHub sync ---------- */
 const CFG_KEY='frostspur-sync';
 const FILE='frostspur.json';
 const API='https://api.github.com';
 let cfg=null;
 try{cfg=JSON.parse(localStorage.getItem(CFG_KEY)||'null');}catch(e){cfg=null;}
-let ready=false,dirty=false,pushing=false,pulling=false,pushTimer=null,lastSync=0;
+let ready=false,dirty=false,syncing=false,again=false,pushTimer=null,lastSync=0;
 let syncState='none',syncMsg='';
 
 function saveLocal(){try{localStorage.setItem(KEY,JSON.stringify(S));}catch(e){}}
@@ -595,52 +649,63 @@ async function ensureGist(){
   cfg.gistId=(await findGist())||(await createGist());
   saveCfg();
 }
-async function pull(){
-  if(!cfg||pulling)return;
-  pulling=true;
-  if(syncState!=='saved')setSync('loading');
+async function readRemote(){
+  await ensureGist();
+  let g;
+  try{g=await gh('/gists/'+cfg.gistId);}
+  catch(e){
+    if(e.kind!=='missing')throw e;
+    cfg.gistId=null;saveCfg();await ensureGist();g=await gh('/gists/'+cfg.gistId);
+  }
+  const f=g&&g.files&&g.files[FILE];
+  if(!f)return null;
+  let c=f.content;
+  if(f.truncated&&f.raw_url){
+    try{const r=await fetch(f.raw_url,{cache:'no-store'});c=await r.text();}catch(e){throw SyncError('offline','Keine Verbindung.');}
+  }
+  try{return JSON.parse(c);}catch(e){return null;}
+}
+/* Always: read GitHub, merge with this device, write back only if something new came from here. */
+async function sync(){
+  if(!cfg)return;
+  if(syncing){again=true;return;}
+  syncing=true;again=false;dirty=false;
+  clearTimeout(pushTimer);pushTimer=null;
+  if(syncState!=='saved'&&syncState!=='saving')setSync('loading');
   try{
-    await ensureGist();
-    let g;
-    try{g=await gh('/gists/'+cfg.gistId);}
-    catch(e){
-      if(e.kind!=='missing')throw e;
-      cfg.gistId=null;await ensureGist();g=await gh('/gists/'+cfg.gistId);
+    const R=await readRemote();
+    let write=!R||!R.appUrl;
+    if(R&&Array.isArray(R.habits)){
+      const Rn=normalize(JSON.parse(JSON.stringify(R)));
+      delete Rn.appUrl;
+      if(S.sample){
+        if(Rn.habits.length)applyState(Rn);
+      }else{
+        const next=mergeStates(S,Rn);
+        const same=canon(next)===canon(Rn);
+        if(same)next.updatedAt=Rn.updatedAt;
+        else{next.updatedAt=Math.max(S.updatedAt||0,Rn.updatedAt||0)+1;write=true;}
+        applyState(next);
+      }
     }
-    const f=g&&g.files&&g.files[FILE];
-    let R={};
-    if(f&&f.content){try{R=JSON.parse(f.content)||{};}catch(e){R={};}}
+    if(write)await gh('/gists/'+cfg.gistId,{method:'PATCH',body:{files:{[FILE]:{content:payload()}}}});
     ready=true;lastSync=Date.now();
-    const ru=Number(R.updatedAt)||0,lu=S.updatedAt||0;
-    if(ru>lu&&Array.isArray(R.habits))adopt(R);
-    else if(lu>ru||!R.appUrl)dirty=true;
-    pulling=false;
-    if(dirty)await push();else setSync('saved');
-  }catch(e){pulling=false;fail(e);}
+    if(!dirty&&!again)setSync('saved');
+  }catch(e){
+    dirty=true;
+    if(e.kind==='missing'){cfg.gistId=null;saveCfg();}
+    fail(e);
+  }
+  syncing=false;
+  boot();
+  if(again||(dirty&&syncState==='saving'))schedulePush();
 }
 function schedulePush(){
   if(!cfg)return;
   dirty=true;
   if(syncState!=='bad')setSync('saving');
   clearTimeout(pushTimer);
-  pushTimer=setTimeout(push,1500);
-}
-async function push(){
-  clearTimeout(pushTimer);pushTimer=null;
-  if(!cfg||!dirty||pushing)return;
-  if(!ready||!cfg.gistId){pull();return;}
-  pushing=true;dirty=false;
-  try{
-    await gh('/gists/'+cfg.gistId,{method:'PATCH',body:{files:{[FILE]:{content:payload()}}}});
-    lastSync=Date.now();
-    if(!dirty)setSync('saved');
-  }catch(e){
-    dirty=true;
-    if(e.kind==='missing'){cfg.gistId=null;ready=false;}
-    fail(e);
-  }
-  pushing=false;
-  if(dirty&&!pushTimer&&syncState==='saving')pushTimer=setTimeout(push,1500);
+  pushTimer=setTimeout(sync,1200);
 }
 function fail(e){
   const k=e&&e.kind;
@@ -650,11 +715,11 @@ function fail(e){
 }
 function resync(){
   if(!cfg)return;
-  if(dirty)push();else if(Date.now()-lastSync>20000)pull();
+  if(dirty||Date.now()-lastSync>20000)sync();
 }
 window.addEventListener('online',resync);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)resync();});
-setInterval(()=>{if(cfg&&dirty&&(syncState==='offline'||syncState==='error'))push();},60000);
+setInterval(()=>{if(cfg&&dirty&&(syncState==='offline'||syncState==='error'))sync();},60000);
 
 const SYNC={
   none:['Sync einrichten',''],
@@ -719,7 +784,7 @@ function record(e){
 function process(announce){
   const res=rollover(S,curDay);
   res.events.forEach(record);
-  if(res.changed&&(!S.sample||S.updatedAt>0))persist();
+  if(res.changed)saveLocal();
   if(announce)toastMany(res.events.map(eventToast));
 }
 
@@ -727,6 +792,7 @@ function process(announce){
 function findHabit(id){return S.habits.find(h=>h.id===id);}
 function toggle(id){
   const h=findHabit(id);if(!h)return;
+  h.edits[curDay]=Date.now();
   const i=h.done.indexOf(curDay);
   if(i>=0){
     h.done.splice(i,1);
@@ -751,6 +817,7 @@ const fmtDay=k=>new Intl.DateTimeFormat('de-DE',{weekday:'short',day:'numeric',m
 /* Past day edit: done -> not done (streak breaks), otherwise -> done (ice back if it was frozen). */
 function setPast(id,day){
   const h=findHabit(id);if(!h||!S.editPast||day>=curDay)return;
+  h.edits[day]=Date.now();
   const msgs=[];
   const di=h.done.indexOf(day);
   if(di>=0){
@@ -773,11 +840,12 @@ function setPast(id,day){
 function addHabit(name,after,chance,note){
   if(S.sample){S.habits=[];S.prio=[];S.freezes=0;S.log=[];S.sample=false;}
   const nid=uid();
-  S.habits.push({id:nid,name:name,after:after,chance:chance,note:note||'',created:curDay,checked:addDays(curDay,-1),rolled:[],done:[],frozen:[]});
+  S.habits.push({id:nid,name:name,after:after,chance:chance,note:note||'',created:curDay,checked:addDays(curDay,-1),rolled:[],done:[],frozen:[],edits:{}});
   S.prio.push(nid);
   persist();render();
 }
 function deleteHabit(id){
+  S.deleted[id]=Date.now();
   S.habits=S.habits.filter(h=>h.id!==id);
   S.prio=S.prio.filter(x=>x!==id);
   persist();render();
@@ -999,12 +1067,12 @@ setInterval(tick,30000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick();});
 
 /* ---------- adopt remote state ---------- */
-function adopt(R){
-  S=normalize(JSON.parse(JSON.stringify(R)));
+function applyState(next){
+  S=next;
   delete S.appUrl;
   DAYSTART=S.dayStart;curDay=todayKey();
   saveLocal();
-  process(true);
+  if(booted)process(true);
   render();
   if(sheet.mode==='edit'&&openPanel&&openPanel.id==='sheet'&&!findHabit(sheet.id))closeSheet();
 }
@@ -1043,12 +1111,13 @@ $('#connect').addEventListener('click',async()=>{
   cfg={token:t,gistId:null};saveCfg();
   ready=false;dirty=false;
   $('#f-token').value='';
-  await pull();
+  renderBrowserNote();
+  await sync();
 });
-$('#sync-now').addEventListener('click',()=>{if(!cfg)return;if(dirty)push();else{lastSync=0;pull();}});
+$('#sync-now').addEventListener('click',()=>{if(cfg)sync();});
 $('#disconnect').addEventListener('click',()=>{
   cfg=null;saveCfg();ready=false;dirty=false;clearTimeout(pushTimer);
-  setSync('none');
+  setSync('none');renderBrowserNote();
 });
 
 function resetImport(){
@@ -1070,7 +1139,10 @@ $('#imp').addEventListener('click',()=>{
 $('#imp-no').addEventListener('click',resetImport);
 $('#imp-yes').addEventListener('click',()=>{
   if(!pendingImport)return;
+  const before=S.sample?[]:S.habits.map(h=>h.id),oldDel=S.deleted||{};
   S=normalize(JSON.parse(JSON.stringify(pendingImport)));
+  S.deleted=Object.assign({},oldDel,S.deleted);
+  before.forEach(id=>{if(!S.habits.some(h=>h.id===id))S.deleted[id]=Date.now();});
   delete S.appUrl;
   S.sample=false;
   DAYSTART=S.dayStart;curDay=todayKey();
@@ -1092,9 +1164,24 @@ $('#exp').addEventListener('click',()=>{
 });
 
 /* ---------- start ---------- */
-process(true);
+function renderBrowserNote(){
+  let standalone=false;
+  try{standalone=window.navigator.standalone===true||matchMedia('(display-mode: standalone)').matches;}catch(e){}
+  $('#browser-note').hidden=standalone||!!cfg;
+}
+/* With sync on, missed days are only judged after GitHub has answered,
+   so an outdated copy on this device cannot break a streak. */
+var booted=false;
+function boot(){
+  if(booted)return;
+  booted=true;
+  process(true);
+  render();
+}
+renderBrowserNote();
 render();
-if(cfg)pull();else setSync('none');
+if(cfg){sync();setTimeout(boot,6000);}
+else{setSync('none');boot();}
 if('serviceWorker' in navigator){
   window.addEventListener('load',()=>{navigator.serviceWorker.register('sw.js').catch(()=>{});});
 }

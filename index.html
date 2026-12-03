@@ -833,6 +833,23 @@ function tryRoll(h,day){
   }
   return e;
 }
+/* A past day was unticked: like at the end of a day, ice steps in if the streak was running.
+   The gap is this day plus any missed days right after it (up to yesterday).
+   Returns the number of ice used, -1 if there was not enough, 0 if there was no streak to save. */
+function freezeGap(h,day){
+  const D=new Set(h.done),F=new Set(h.frozen);
+  const prev=addDays(day,-1);
+  if(!D.has(prev)&&!F.has(prev))return 0;
+  const gap=[];
+  let d=day;
+  while(d<curDay&&!D.has(d)&&!F.has(d)){gap.push(d);d=addDays(d,1);}
+  if(!gap.length)return 0;
+  if(S.freezes<gap.length)return -1;
+  gap.forEach(x=>h.frozen.push(x));
+  S.freezes-=gap.length;
+  record({k:'use',h:h.name,n:streakEnding(h,prev),r:gap.length});
+  return gap.length;
+}
 /* Untick: take back the ice this day brought, if it is still in the vault. */
 function takeBack(h,day){
   const i=h.iceHeld.indexOf(day);
@@ -849,9 +866,12 @@ function setPast(id,day){
   const di=h.done.indexOf(day);
   if(di>=0){
     h.done.splice(di,1);
-    msgs.push({t:fmtDay(day)+' ist bei „'+h.name+'“ jetzt nicht erledigt.',w:true});
     const m=takeBack(h,day);
     if(m)msgs.push(m);
+    const r=freezeGap(h,day);
+    if(r>0)msgs.push({t:fmtDay(day)+' ist bei „'+h.name+'“ jetzt nicht erledigt. '+(r>1?r+' Eis haben':'Ein Eis hat')+' die Streak gerettet.',w:false});
+    else if(r<0)msgs.push({t:fmtDay(day)+' ist bei „'+h.name+'“ jetzt nicht erledigt. Es war nicht genug Eis da, die Streak ist gerissen.',w:true});
+    else msgs.push({t:fmtDay(day)+' ist bei „'+h.name+'“ jetzt nicht erledigt.',w:true});
   }else{
     const fi=h.frozen.indexOf(day);
     if(fi>=0){

@@ -1,5 +1,5 @@
 // Frosty: speichert die App auf dem Gerät, damit sie auch ohne Netz startet.
-const CACHE = 'frostspur-app-v1';
+const CACHE = 'frostspur-app-v2';
 const FONTS = 'frostspur-fonts-v1';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
 
